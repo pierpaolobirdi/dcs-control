@@ -40,6 +40,8 @@ public sealed class BindingRecorder : IDisposable
     // modules read them). _lit: held now; _seen: completed since the page last asked, so that a tap is not missed.
     private IReadOnlyList<KeyBinding> _combinations = [], _keys = [];
     private readonly HashSet<string> _lit = [], _seen = [];
+    /// <summary>As in flight: a key of the page that shares its button with another lights up once it is known which was pressed.</summary>
+    private readonly PressDetector _presses = new();
     private readonly List<BindingInput> _heldFixture = [];
 
     /// <param name="fixture">Devices to show instead of this PC's; the inputs then come from <see cref="Feed"/> (the
@@ -63,9 +65,10 @@ public sealed class BindingRecorder : IDisposable
         {
             if (_reader is not null) return;
             var reader = new InputReader();
-            reader.Changed += change => { Track(change, bindings => reader.Completed(bindings, change)); Capture(change); };
+            reader.Changed += change => { Track(change, bindings => reader.Completed(bindings, change), () => reader.Apply(_presses, _combinations, change)); Capture(change); };
+            reader.Looked += () => { lock (_state) Light(reader.Look(_presses)); };
             // A device that went away never says that its buttons were let go.
-            reader.DevicesListed += devices => { lock (_state) { _devices = devices; _lit.Clear(); } };
+            reader.DevicesListed += devices => { lock (_state) { _devices = devices; _lit.Clear(); _presses.Clear(); } };
             try { reader.Start(); } catch { reader.Dispose(); throw; }
             _reader = reader;
             _watch.Change(AbandonedMilliseconds / 2, AbandonedMilliseconds / 2);
@@ -93,31 +96,38 @@ public sealed class BindingRecorder : IDisposable
 
     /// <summary>The keys of the page to look at, by their action.</summary>
     /// <exception cref="InvalidOperationException">One of them is not a combination.</exception>
-    public void Watch(IReadOnlyList<KeyBinding> combinations, IReadOnlyList<KeyBinding> keys)
+    public void Watch(IReadOnlyList<KeyBinding> combinations, IReadOnlyList<KeyBinding> keys, PressTimes? times = null)
     {
         if (combinations.Concat(keys).Any(b => string.IsNullOrEmpty(b.Action) || b.Inputs is not { Count: > 0 and <= KeyBinding.MaxInputs } || b.Inputs.Any(i => i is not { Valid: true })))
             throw new InvalidOperationException("Not a combination.");
-        lock (_state) { _combinations = combinations; _keys = keys; _lit.Clear(); _seen.Clear(); }
+        lock (_state) { _combinations = combinations; _keys = keys; _lit.Clear(); _seen.Clear(); _presses.Use(combinations, times ?? PressTimes.Default); }
     }
 
     /// <summary>The actions of <see cref="Watch"/> whose key is held, or was since the last call.</summary>
     public IReadOnlyList<string> Pressed()
     {
         Open();
-        lock (_state) { string[] pressed = [.. _lit.Union(_seen)]; _seen.Clear(); return pressed; }
+        lock (_state)
+        {
+            if (_fixture is not null) Light(_presses.Look(_clock(), b => BindingMatcher.Held(b, FixtureKey, _heldFixture, _devices)));
+            string[] pressed = [.. _lit.Union(_seen)]; _seen.Clear(); return pressed;
+        }
     }
 
-    private void Track(InputChange change, Func<IEnumerable<KeyBinding>, IReadOnlyList<KeyBinding>> completed)
+    private void Track(InputChange change, Func<IEnumerable<KeyBinding>, IReadOnlyList<KeyBinding>> completed, Func<IReadOnlyList<FiredBinding>> fired)
     {
         lock (_state)
         {
             if (change.Down)
-                foreach (var binding in completed(_combinations).Concat(_keys.SelectMany(k => completed([k])))) { _lit.Add(binding.Action); _seen.Add(binding.Action); }
+                foreach (var binding in _keys.SelectMany(k => completed([k]))) { _lit.Add(binding.Action); _seen.Add(binding.Action); }
             else
-                foreach (var binding in _combinations.Concat(_keys))
+                foreach (var binding in _combinations.Where(b => b.Press != KeyPress.Hold).Concat(_keys)) // While Held says when it is off
                     if (binding.Inputs.Any(i => BindingMatcher.Is(i, change.Input, _devices))) _lit.Remove(binding.Action);
+            Light(fired());
         }
     }
+    private void Light(IReadOnlyList<FiredBinding> fired) { foreach (var (binding, held) in fired) if (held || binding.Press != KeyPress.Hold) { _seen.Add(binding.Action); if (held) _lit.Add(binding.Action); } else _lit.Remove(binding.Action); }
+    private bool FixtureKey(int key) => _heldFixture.Any(h => h.Key == key);
 
     /// <summary>An input of the fixture.</summary>
     public void Feed(InputChange change)
@@ -125,7 +135,8 @@ public sealed class BindingRecorder : IDisposable
         lock (_state)
         {
             _heldFixture.RemoveAll(change.Input.Same); if (change.Down) _heldFixture.Add(change.Input);
-            Track(change, bindings => BindingMatcher.Completed(bindings, change, key => _heldFixture.Any(h => h.Key == key), _heldFixture, _devices));
+            IReadOnlyList<KeyBinding> Completed(IEnumerable<KeyBinding> bindings) => BindingMatcher.Completed(bindings, change, FixtureKey, _heldFixture, _devices);
+            Track(change, Completed, () => _presses.Apply(change, Completed(_combinations), _clock(), _devices));
         }
         Capture(change);
     }
@@ -162,7 +173,7 @@ public sealed class BindingRecorder : IDisposable
             _watch.Change(Timeout.Infinite, Timeout.Infinite);
             _reader?.Dispose(); _reader = null;
         }
-        lock (_state) { _lit.Clear(); _seen.Clear(); }
+        lock (_state) { _lit.Clear(); _seen.Clear(); _presses.Clear(); }
         Stop();
     }
 

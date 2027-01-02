@@ -25,6 +25,8 @@ public sealed class InputReader : IDisposable
 
     /// <summary>A key, button or hat direction went down or up.</summary>
     public event Action<InputChange>? Changed;
+    /// <summary>The time passed: every 15 ms, whether anything changed or not.</summary>
+    public event Action? Looked;
     /// <summary>The controllers were listed again: at the start and after one is connected or removed.</summary>
     public event Action<IReadOnlyList<InputDevice>>? DevicesListed;
 
@@ -35,6 +37,13 @@ public sealed class InputReader : IDisposable
     /// <summary>The combinations a change completes. Only for a handler of <see cref="Changed"/>.</summary>
     public IReadOnlyList<KeyBinding> Completed(IEnumerable<KeyBinding> bindings, InputChange change) =>
         BindingMatcher.Completed(bindings, change, _keyboard.Held, _controllers?.Held() ?? [], _controllers?.Devices ?? []);
+
+    /// <summary>What a change does, with the press of each combination told apart. Only for a handler of <see cref="Changed"/>.</summary>
+    public IReadOnlyList<FiredBinding> Apply(PressDetector presses, IReadOnlyList<KeyBinding> bindings, InputChange change) =>
+        presses.Apply(change, Completed(bindings, change), Environment.TickCount64, _controllers?.Devices ?? []);
+    /// <summary>What is due by now. Only for a handler of <see cref="Looked"/>.</summary>
+    public IReadOnlyList<FiredBinding> Look(PressDetector presses) =>
+        presses.Look(Environment.TickCount64, binding => BindingMatcher.Held(binding, _keyboard.Held, _controllers?.Held() ?? [], _controllers?.Devices ?? []));
 
     /// <exception cref="Win32Exception">The keyboard cannot be read.</exception>
     public void Start()
@@ -95,13 +104,14 @@ public sealed class InputReader : IDisposable
             var now = Environment.TickCount64;
             if (now < nextPoll) continue;
             nextPoll = now + PollMilliseconds;
-            if (_controllers is null) continue;
+            if (_controllers is null) { Looked?.Invoke(); continue; }
             if (_refreshAt >= 0 && now >= _refreshAt)
             {
                 _refreshAt = -1;
                 if (!_keyboardAsDevice) { _controllers.Refresh(); DevicesListed?.Invoke(_controllers.Devices); }
             }
             foreach (var change in _controllers.Poll()) Changed?.Invoke(change);
+            Looked?.Invoke();
         }
     }
 

@@ -79,19 +79,25 @@ public sealed record BridgeAction(string Id, string Name, int BridgeKey, Func<Vr
     public static bool IsBridgeKey(int key) => key is >= 0x7F and <= 0x87;
 }
 
-/// <summary>One to four inputs held together, from the keyboard and any devices, for one action.</summary>
+/// <summary>One to five inputs held together, from the keyboard and any devices, for one action.</summary>
 /// <param name="Sounds">The sound (<see cref="BindingSounds"/>) of each <see cref="SoundSlot"/> that has one; null without any.</param>
 public sealed record KeyBinding(string Action, IReadOnlyList<BindingInput> Inputs,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, string>? Sounds = null)
 {
-    public const int MaxInputs = 4;
+    public const int MaxInputs = 5;
+
+    /// <summary>In the file only when it is not a normal press: without one, an earlier version still opens it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public KeyPress Press { get; init; }
 
     /// <summary>What the profile must hold for this action. The modules want exactly the modifiers they were given, and
     /// those of the combination are held while the bridge key is pressed, so the bridge key carries them.</summary>
     [JsonIgnore] public Hotkey Bridge => new(BridgeAction.Find(Action)?.BridgeKey ?? 0, Modifiers);
     [JsonIgnore] public int Modifiers => BindingKeys.Modifiers.Where(m => Inputs.Any(i => i.Key == m.Key)).Sum(m => m.Bit);
 
-    public override string ToString() => string.Join(" + ", Inputs);
+    public override string ToString() => string.Join(" + ", Inputs) + Press switch { KeyPress.Long => " (long press)", KeyPress.Double => " (double press)", KeyPress.Hold => " (While Held)", _ => "" };
+
+    /// <summary>The same keys and buttons, whatever their order.</summary>
+    internal bool SameInputs(KeyBinding other) => Inputs.Count == other.Inputs.Count && other.Inputs.All(i => Inputs.Any(i.Same));
 
     /// <summary>Every input of <paramref name="other"/> and at least one more.</summary>
     internal bool Extends(KeyBinding other) => Inputs.Count > other.Inputs.Count && other.Inputs.All(i => Inputs.Any(i.Same));
@@ -103,6 +109,10 @@ public sealed record KeyBinding(string Action, IReadOnlyList<BindingInput> Input
         var slots = BridgeAction.Find(action)?.Sounds ?? [];
         return sounds.Any(s => slots.All(x => x.Id != s.Key) || !BindingSounds.Valid(s.Value)) ? "The combination holds an unknown sound." : null;
     }
+
+    /// <summary>Why <paramref name="action"/> cannot have this press, or null when it can.</summary>
+    public static string? PressProblem(string action, KeyPress press) => press == KeyPress.Hold && BridgeAction.Find(action)?.Sounds != SoundSlot.OnOff
+        ? "Only a function that is on or off can be While Held." : null;
 
     /// <summary>Why the combination cannot be used, or null when it can.</summary>
     public static string? Problem(IReadOnlyList<BindingInput> inputs)
@@ -119,6 +129,12 @@ public sealed record KeyBinding(string Action, IReadOnlyList<BindingInput> Input
     }
 }
 
+/// <summary>The combinations of a flight and their times.</summary>
+public sealed record ActiveBindings(IReadOnlyList<KeyBinding> Bindings, PressTimes Times)
+{
+    public static ActiveBindings None { get; } = new([], PressTimes.Default);
+}
+
 /// <summary>The combinations, in a file of their own: an earlier DCS Control refuses a profile with a setting it does not
 /// know, and the devices belong to the PC, not to a preset.</summary>
 public sealed record BindingsFile(int SchemaVersion, IReadOnlyList<KeyBinding> Bindings)
@@ -126,6 +142,9 @@ public sealed record BindingsFile(int SchemaVersion, IReadOnlyList<KeyBinding> B
     public const int CurrentSchema = 1;
     /// <summary>The sounds of the actions without a combination now, by action: another key keeps them. Null without any.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? KeptSounds { get; init; }
+    /// <summary>The times of the long and double presses and of While Held; null for <see cref="PressTimes.Default"/>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public PressTimes? PressTimes { get; init; }
+    [JsonIgnore] public PressTimes Times => PressTimes ?? PressTimes.Default;
     /// <summary>The folder of the combinations and the reader's log, in DCS Control's state folder.</summary>
     public static string FolderIn(string stateRoot) => System.IO.Path.Combine(stateRoot, "bindings");
     public static string PathIn(string stateRoot) => System.IO.Path.Combine(FolderIn(stateRoot), "bindings.json");
@@ -164,8 +183,9 @@ public sealed record BindingsFile(int SchemaVersion, IReadOnlyList<KeyBinding> B
         foreach (var binding in file.Bindings)
         {
             if (binding?.Inputs is null || binding.Inputs.Any(i => i is null) || BridgeAction.Find(binding.Action ?? "") is null) throw new InvalidDataException($"{Path.GetFileName(path)} holds an unknown action.");
-            if ((KeyBinding.Problem(binding.Inputs) ?? KeyBinding.SoundProblem(binding.Action!, binding.Sounds)) is { } problem) throw new InvalidDataException($"{Path.GetFileName(path)}, {binding.Action}: {problem}");
+            if ((KeyBinding.Problem(binding.Inputs) ?? KeyBinding.SoundProblem(binding.Action!, binding.Sounds) ?? KeyBinding.PressProblem(binding.Action!, binding.Press)) is { } problem) throw new InvalidDataException($"{Path.GetFileName(path)}, {binding.Action}: {problem}");
         }
+        if (file.PressTimes?.Problem is { } times) throw new InvalidDataException($"{Path.GetFileName(path)}: {times}");
         foreach (var (action, sounds) in file.KeptSounds ?? new Dictionary<string, IReadOnlyDictionary<string, string>>())
             if (sounds is null || KeyBinding.SoundProblem(action, sounds) is not null) throw new InvalidDataException($"{Path.GetFileName(path)} holds an unknown sound.");
         return file;
@@ -180,11 +200,19 @@ public sealed record BindingsFile(int SchemaVersion, IReadOnlyList<KeyBinding> B
 
     /// <summary>These combinations with the one of <paramref name="action"/> replaced, or removed when null. Removed without a
     /// word about its sounds (null), they are kept for the next one; with none (empty) they are forgotten.</summary>
-    public BindingsFile With(string action, IReadOnlyList<BindingInput>? inputs, IReadOnlyDictionary<string, string>? sounds = null)
+    public BindingsFile With(string action, IReadOnlyList<BindingInput>? inputs, IReadOnlyDictionary<string, string>? sounds = null, KeyPress press = KeyPress.Normal)
     {
         var others = Bindings.Where(b => b.Action != action);
         var kept = (KeptSounds ?? new Dictionary<string, IReadOnlyDictionary<string, string>>()).Where(k => k.Key != action).ToDictionary();
         if (inputs is null && sounds is null && (Bindings.FirstOrDefault(b => b.Action == action)?.Sounds ?? KeptSounds?.GetValueOrDefault(action)) is { Count: > 0 } had) kept[action] = had;
-        return this with { Bindings = [.. inputs is null ? others : others.Append(new KeyBinding(action, inputs, sounds is { Count: > 0 } ? sounds : null))], KeptSounds = kept.Count > 0 ? kept : null };
+        return this with { Bindings = [.. inputs is null ? others : others.Append(new KeyBinding(action, inputs, sounds is { Count: > 0 } ? sounds : null) { Press = press })], KeptSounds = kept.Count > 0 ? kept : null };
+    }
+
+    /// <summary>These combinations with the time of <paramref name="press"/>, and for While Held the pause between pulses.</summary>
+    /// <exception cref="InvalidOperationException">It is not a time for it.</exception>
+    public BindingsFile WithTime(KeyPress press, int milliseconds, int? gap = null)
+    {
+        var times = press switch { KeyPress.Long => Times with { Long = milliseconds }, KeyPress.Double => Times with { Double = milliseconds }, KeyPress.Hold => Times with { Hold = milliseconds, Gap = gap ?? Times.Gap }, _ => Times };
+        return times.Problem is { } problem ? throw new InvalidOperationException(problem) : this with { PressTimes = times == PressTimes.Default ? null : times };
     }
 }

@@ -80,6 +80,11 @@ internal sealed class FlightKeys : IDisposable
         return new((int)(word >> 16), (int)(word >> 8 & 0xFF) - 1);
     }
 
+    /// <summary>How the action stands now, whoever changed it (the module's names in the header). Null when no module listens
+    /// to it, -1 when its module has not said.</summary>
+    public int? Now(string action) => IndexOf(action) is >= 0 and var index && _view.ReadInt32(Listening + 4 * index) >= 1
+        ? (int)(_view.ReadUInt32(State + 4 * index) & 0xFF) - 1 : null;
+
     public void Dispose() { _view.Dispose(); _file.Dispose(); }
 }
 

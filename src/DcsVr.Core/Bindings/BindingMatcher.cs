@@ -25,6 +25,10 @@ public static class BindingMatcher
             || BindingKeys.Modifiers.All(m => keyHeld(m.Key) == ((binding.Modifiers & m.Bit) != 0));
     }
 
+    /// <summary>Every input of <paramref name="binding"/> is held.</summary>
+    public static bool Held(KeyBinding binding, Func<int, bool> keyHeld, IReadOnlyCollection<BindingInput> heldOnDevices, IReadOnlyCollection<InputDevice> devices) =>
+        binding.Inputs.All(i => i.Key is { } key ? keyHeld(key) : heldOnDevices.Any(h => Is(i, h, devices)));
+
     /// <summary>A device is known by its GUID. By its name only when no connected device has that GUID any more: Windows
     /// may give a new one when the USB port changes.</summary>
     internal static bool Is(BindingInput wanted, BindingInput input, IReadOnlyCollection<InputDevice> devices)

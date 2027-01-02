@@ -83,7 +83,7 @@ function wireDefaultKey(f) {
   const info = HOTKEYS[f.path];
   $('default-'+f.path).addEventListener('click',() => {
     if (busy || f.input.disabled) return;
-    const taken = keyTaken(f.path, info.fallback);
+    const taken = keyTaken(f.path, info.fallback) ?? keyInCombination(f.path, info.fallback);
     if (taken) { showHotkey(f,takenText(keyLabel(parseKey(info.fallback)), taken),'error'); return; }
     f.input.value = info.fallback; f.input.dispatchEvent(new Event('change',{bubbles:true})); showHotkey(f);
   });

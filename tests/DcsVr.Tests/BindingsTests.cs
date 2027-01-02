@@ -75,6 +75,124 @@ static class BindingsTests
             require(Completed(Button(Throttle, 2, "Throttle"), [], []) == "", "The same button of another device.");
         });
 
+        test("Bindings: a normal, a long and a double press of one button are told apart, and a button with one press never waits", () =>
+        {
+            InputDevice[] devices = [new(Stick, "Stick", 32, 1)];
+            var b5 = Button(Stick, 4); var b3 = Button(Stick, 2);
+            KeyBinding On(string action, KeyPress press, params BindingInput[] inputs) => new(action, inputs) { Press = press };
+            KeyBinding normal = On("N", KeyPress.Normal, b5), longer = On("L", KeyPress.Long, b5), twice = On("D", KeyPress.Double, b5), with = On("C", KeyPress.Normal, b3, b5);
+            // Steps: "+5" and "-5" at a time, looked at every 15 ms as the reader does. What fired, with when.
+            string Play(KeyBinding[] all, string steps, PressTimes? times = null, int lostAt = int.MaxValue, int until = 3000)
+            {
+                var detector = new PressDetector(); var held = new List<BindingInput>(); var said = new List<string>(); detector.Use(all, times ?? PressTimes.Default);
+                var changes = steps.Split(' ').Select(s => s.Split('@')).Select(s => (At: int.Parse(s[1]), Down: s[0][0] == '+', Input: s[0][1] == '5' ? b5 : b3)).ToArray();
+                void Say(IReadOnlyList<FiredBinding> fired, int now) { foreach (var f in fired) said.Add(f.Binding.Action + (f.Held ? "" : "'") + "@" + now); }
+                for (var now = 0; now <= until; now += 5)
+                {
+                    foreach (var c in changes.Where(c => c.At == now))
+                    {
+                        if (now > lostAt) continue;
+                        if (c.Down) held.Add(c.Input); else held.Remove(c.Input);
+                        InputChange change = new(c.Input, c.Down); Say(detector.Apply(change, BindingMatcher.Completed(all, change, _ => false, held, devices), now, devices), now);
+                    }
+                    if (now == lostAt) held.Clear();
+                    if (now % 15 == 0) Say(detector.Look(now, b => BindingMatcher.Held(b, _ => false, held, devices)), now);
+                }
+                return string.Join(" ", said);
+            }
+            void Is(string got, string expected, string what) => require(got == expected, $"{what}: \"{got}\", not \"{expected}\"");
+            Is(Play([normal], "+5@30 -5@900 +5@1000"), "N@30 N@1000", "A normal press alone, at once however long");
+            Is(Play([normal, longer], "+5@30 -5@130"), "N'@130", "Beside a long one, when let go"); Is(Play([normal, longer], "+5@30 -5@1500"), "L@540", "Long: on time, still held, once");
+            Is(Play([normal, longer], "+5@30 -5@530"), "L@530", "Let go just as it is due"); Is(Play([normal, longer], "+5@30 -5@525"), "N'@525", "Just before");
+            Is(Play([longer], "+5@30 -5@130 +5@600 -5@1300"), "L@1110", "Long alone: a short press does nothing");
+            Is(Play([normal, twice], "+5@30 -5@130"), "N'@435", "Beside a double one, when no second press came"); Is(Play([normal, twice], "+5@30 -5@130 +5@300 -5@400"), "D@300", "Double: as it goes down again, and no normal one");
+            Is(Play([normal, twice], "+5@30 -5@130 +5@450 -5@500"), "N'@435 N'@810", "Too late: two normal ones"); Is(Play([normal, twice], "+5@30 -5@1500"), "N@540", "Held for long it is a normal one, without waiting for a second");
+            Is(Play([twice], "+5@30 -5@130 +5@1000 -5@1900 +5@2000"), "", "Double alone: single presses, and one after a long one, do nothing");
+            Is(Play([normal, longer, twice], "+5@30 -5@130 +5@1000 -5@1100 +5@1200 -5@1250 +5@2000"), "N'@435 D@1200 L@2505", "All three of one button");
+            Is(Play([normal, twice], "+5@30 -5@80 +5@150 -5@200 +5@280 -5@330 +5@400"), "D@150 D@400", "Four quick presses are two double ones");
+            Is(Play([normal, longer], "+5@30 -5@330 +5@1000 -5@1500", new(250, 300)), "L@285 L@1260", "Another time for the long press"); Is(Play([normal, twice], "+5@30 -5@130 +5@600", new(500, 600)), "D@600", "Another for the double one");
+            // With button 3 it is another combination, whichever goes down first.
+            Is(Play([normal, longer, with], "+5@30 +3@200 -3@900 -5@1000"), "C@200", "Button 5 was on its way to a long press"); Is(Play([normal, longer, with], "+3@30 +5@200 -5@900"), "C@200", "The other way round");
+            Is(Play([normal, On("CL", KeyPress.Long, b5, b3), with], "+5@30 +3@200 -3@300 +3@600"), "N@30 C'@300 CL@1110", "A combination has its own long press, and does not make its button wait");
+            // Unplugged while it is held: nothing. The reader stopped for a while: what was held then is forgotten.
+            Is(Play([normal, longer], "+5@30 -5@1500", lostAt: 200), "", "Unplugged");
+            var late = new PressDetector(); KeyBinding[] both = [normal, longer]; late.Use(both, PressTimes.Default); late.Look(0, _ => true); late.Apply(new(b5, true), both, 10, devices);
+            require(late.Look(200, _ => true).Count == 0 && late.Look(900, _ => true).Count == 0 && late.Apply(new(b5, false), [], 910, devices).Count == 0, "Asleep in the middle of a press.");
+            late.Apply(new(b5, true), both, 1000, devices); late.Use([normal, longer], PressTimes.Default); require(late.Apply(new(b5, false), [], 1100, devices).Count == 0, "Other combinations in the middle of a press.");
+        });
+
+        test("Bindings: While Held: a function that is on only while its button is held", () =>
+        {
+            InputDevice[] devices = [new(Stick, "Stick", 32, 1)]; var b5 = Button(Stick, 4); var b3 = Button(Stick, 2);
+            KeyBinding hold = new("engineToggleKey", [b5]) { Press = KeyPress.Hold }, longer = new("audioToggleKey", [b5]) { Press = KeyPress.Long }, with = new("neuralToggleKey", [b3, b5]);
+            string Said(IReadOnlyList<FiredBinding> fired) => string.Join(" ", fired.Select(f => f.Binding.Action[0] + (f.Held ? "+" : "-")));
+            var detector = new PressDetector(); KeyBinding[] all = [hold, with]; var atOnce = new PressTimes(Hold: 0); detector.Use(all, atOnce);
+            string Apply(BindingInput input, bool down, long now, params KeyBinding[] completed) => Said(detector.Apply(new(input, down), completed, now, devices));
+            require(Apply(b5, true, 0, hold) == "e+" && Said(detector.Look(15, _ => true)) == "" && Said(detector.Look(2000, _ => true)) == "" && Apply(b5, false, 2100) == "e-" && Said(detector.Look(2115, _ => false)) == "", "On as it goes down, off as it is let go, once each.");
+            require(Apply(b5, true, 3000, hold) == "e+" && Said(detector.Look(3015, _ => false)) == "e-" && Apply(b5, false, 3030) == "", "Unplugged: off.");
+            require(Apply(b5, true, 4000, hold) == "e+" && Apply(b3, true, 4100, with) == "n+" && Apply(b3, false, 4200) == "" && Apply(b5, false, 4300) == "e-", "Another combination over it does not turn it off.");
+            require(Apply(b5, true, 5000, longer, hold) == "e+" && Said(detector.Look(5600, _ => true)) == "" && Apply(b5, false, 5700) == "e-", "Alone on its button, whatever the file says.");
+            Apply(b5, true, 6000, hold); detector.Use([hold with { }, with], atOnce); require(Said(detector.Look(6015, _ => true)) == "", "The same combinations read again."); detector.Use([with], atOnce); require(Said(detector.Look(6030, _ => true)) == "e-" && Apply(b5, false, 6100) == "", "Taken out while it is held: off.");
+            // Its time: 200 ms unless changed.
+            string Look(long at, bool still = true) => Said(detector.Look(at, _ => still)); detector.Use(all, PressTimes.Default); Look(7000);
+            require(Apply(b5, true, 7000, hold) == "" && Look(7015) == "" && Look(7190) == "" && Apply(b5, false, 7195) == "" && Look(7300) == "", "Touched: nothing, on or off.");
+            require(Apply(b5, true, 8000, hold) == "" && Look(8190) == "" && Look(8205) == "e+" && Look(8220) == "" && Apply(b5, false, 8300) == "e-", "Held for its time.");
+            require(Apply(b5, true, 9000, hold) == "" && Apply(b3, true, 9100, with) == "n+" && Look(9300) == "" && Apply(b3, false, 9400) == "" && Apply(b5, false, 9500) == "", "A longer combination before its time takes its place.");
+            require(Apply(b5, true, 10000, hold) == "" && Look(10900) == "e+" && Apply(b5, false, 11000) == "e-", "The PC was busy and it is still held: on."); require(Apply(b5, true, 12000, hold) == "" && Apply(b5, false, 12900) == "" && Look(12915) == "", "Let go meanwhile: nothing.");
+            require(Apply(b5, true, 13000, hold) == "" && Look(13050, false) == "" && Look(13300) == "", "Unplugged before its time."); Apply(b5, true, 14000, hold); detector.Use([with], PressTimes.Default); require(Look(14300) == "", "Taken out before its time.");
+
+            // A controller that sends pulses while the button is held: 20 ms down and 60 up, pauses of less than 100 ms counted as held.
+            detector = new(); detector.Use(all, new(Hold: 0, Gap: 100)); var heard = "";
+            for (var at = 20000; at < 21000; at += 80) { heard += Apply(b5, true, at, hold) + Look(at + 10) + Apply(b5, false, at + 20) + Look(at + 35, false) + Look(at + 70, false); }
+            require(heard == "e+" && Look(21055, false) == "" && Look(21085, false) == "e-" && Look(21100, false) == "" && Apply(b5, true, 21200, hold) == "e+" && Apply(b5, false, 21300) == "" && Look(21415, false) == "e-", "Pulses: on once, off once, 100 ms after the last: " + heard);
+            require(Apply(b5, true, 22000, hold) == "e+" && Apply(b5, false, 22020) == "" && Apply(b5, true, 22200, hold) == "e- e+" && Apply(b5, false, 22210) == "" && Look(22330, false) == "e-", "A longer pause: let go and held again.");
+            detector = new(); detector.Use(all, new(Hold: 200, Gap: 100)); require(Apply(b5, true, 0, hold) == "" && Apply(b5, false, 150) == "" && Look(210, false) == "" && Look(260, false) == "" && Look(400, false) == "", "Touched: not on in the pause after it.");
+            Apply(b5, true, 1000, hold); Apply(b5, false, 1020); Apply(b5, true, 1080, hold); Apply(b5, false, 1100); Apply(b5, true, 1160, hold); require(Look(1170) == "" && Apply(b5, false, 1180) == "" && Look(1215, false) == "" && Apply(b5, true, 1240, hold) == "" && Look(1245) == "e+" && Look(1255) == "", "Its time counts from the first pulse.");
+
+            // The module: how it stands, one switch every 300 ms, and how long it takes to answer.
+            long now = 0; bool? on = false; var count = 0; var last = -1000L; var delay = 0; var refuses = false; var due = new List<long>(); var pressed = new List<long>(); var gaveUp = 0; var front = true; var taken = BridgePress.Pressed;
+            HeldActions? held = null;
+            held = new(_ => new(on, count), _ => { pressed.Add(now); if (!refuses && taken == BridgePress.Pressed && now - last >= 300) { last = now; due.Add(now + delay); } return taken; }, _ => gaveUp++, () => front, () => now);
+            void Run(long until) { for (; now < until; now += 5) { if (due.RemoveAll(d => d <= now) > 0) { if (on is { } was) on = !was; count++; } if (now % 10000 % 15 == 0) held.Poll(); } }
+            void Start(bool? state, int answers = 0) { held.Clear(); due.Clear(); pressed.Clear(); gaveUp = 0; refuses = false; taken = BridgePress.Pressed; on = state; delay = answers; now += 10000 - now % 10000; last = now - 1000; }
+            string Times() => string.Join(" ", pressed.Select(p => p % 10000));
+            Start(false); var from = now; held.Set(hold, true); Run(from + 1000); require(on == true && Times() == "0", "On: " + Times()); held.Set(hold, false); Run(from + 2000); require(on == false && Times() == "0 1005" && !held.Poll(), "Off: " + Times());
+            Start(false); from = now; held.Set(hold, true); Run(from + 60); held.Set(hold, false); Run(from + 1000); require(on == false && Times() == "0 360", "A tap ends off: " + Times());
+            Start(true); from = now; held.Set(hold, true); Run(from + 500); require(on == true && Times() == "", "On already: not switched."); held.Set(hold, false); Run(from + 1500); require(on == false && pressed.Count == 1, "Off when let go.");
+            Start(false, 1200); from = now; held.Set(hold, true); Run(from + 100); held.Set(hold, false); Run(from + 5000); require(on == false && pressed.Count == 2 && pressed[1] - from >= 1200, "Let go before a slow answer: " + Times());
+            Start(false); from = now; held.Set(hold, true); Run(from + 400); held.Set(hold, false); held.Set(hold, true); Run(from + 1500); require(on == true && Times() == "0", "Let go and held again at once.");
+            Start(false); refuses = true; from = now; held.Set(hold, true); Run(from + 3100); refuses = false; Run(from + 7000); require(on == true && gaveUp == 0, "Refused at first, it asks again: " + Times());
+            Start(false); refuses = true; from = now; held.Set(hold, true); Run(from + 30000); require(pressed.Count == HeldActions.MostTries && gaveUp == 1 && !held.Poll(), "Not for ever: " + Times()); refuses = false; held.Set(hold, false); Run(from + 31000); require(on == false && pressed.Count == HeldActions.MostTries, "Off as it is: nothing to press.");
+            // Let go with another window in front: one press, then none until DCS is back.
+            Start(true); refuses = true; front = false; from = now; held.Set(hold, false); Run(from + 60000); require(on == true && pressed.Count == 1 && gaveUp == 0 && held.Poll(), "Waits for DCS: " + Times()); refuses = false; front = true; Run(from + 60100); require(on == false && pressed.Count == 2, "Off once DCS is back: " + Times());
+            Start(true); refuses = true; from = now; held.Set(hold, false); Run(from + 20000); refuses = false; Run(from + 24000); require(on == false && gaveUp == 0, "Busy for twenty seconds: still turned off.");
+            // Nobody says how it stands: one press for each.
+            Start(null); from = now; held.Set(hold, true); Run(from + 1000); held.Set(hold, false); Run(from + 2000); require(Times() == "0 1005", "Unknown: " + Times());
+            Start(null); from = now; held.Set(hold, true); Run(from + 50); held.Set(hold, false); Run(from + 1000); require(Times() == "0 360", "Unknown, a tap: " + Times());
+            Start(null); taken = BridgePress.NotTaken; from = now; held.Set(hold, true); Run(from + 30); held.Set(hold, false); Run(from + 1000); require(pressed.Count == 1, "The first was not taken: no second.");
+            // Another DCS: what was held in the one before is forgotten.
+            Start(false); held.Set(hold, true); held.Clear(); Run(now + 500); require(pressed.Count == 0, "Another DCS.");
+
+            var path = Path.Combine(root, "bindings-hold.json"); var file = BindingsFile.Empty.With("engineToggleKey", [b5], null, KeyPress.Hold); file.Save(path);
+            require(BindingsFile.Load(path).Bindings is [{ Press: KeyPress.Hold }] && file.Bindings[0].ToString() == "Stick: button 5 (While Held)", File.ReadAllText(path));
+            foreach (var action in BridgeAction.All) require(KeyBinding.PressProblem(action.Id, KeyPress.Hold) is null == action.Id is not ("frameGenModeKey" or "colorModeKey") && KeyBinding.PressProblem(action.Id, KeyPress.Long) is null, action.Id);
+            BindingsFile.Empty.With("colorModeKey", [b5], null, KeyPress.Hold).Save(path); var refused = false; try { BindingsFile.Load(path); } catch (InvalidDataException) { refused = true; } require(refused, "Color mode while held.");
+            file.WithTime(KeyPress.Hold, 0).Save(path); require(BindingsFile.Load(path).Times == new PressTimes(Hold: 0) && PressTimes.Default.Of(KeyPress.Hold) == 200, "At once: " + File.ReadAllText(path)); file.WithTime(KeyPress.Hold, 200, 120).Save(path); require(BindingsFile.Load(path).Times == new PressTimes(Gap: 120) && BindingsFile.Load(path).WithTime(KeyPress.Hold, 300).Times.Gap == 120 && BindingsFile.Load(path).WithTime(KeyPress.Hold, 200, 0).PressTimes is null && new PressTimes(Gap: 501).Problem is not null, "The pause between pulses: " + File.ReadAllText(path)); File.WriteAllText(path, File.ReadAllText(path).Replace("\"hold\": 0", "\"double\": 300").Replace("\"double\": 300,\n    \"double\": 300", "\"double\": 300")); require(BindingsFile.Load(path).Times.Hold == 200, "A file from before it."); refused = false; try { file.WithTime(KeyPress.Hold, 1001); } catch (InvalidOperationException) { refused = true; } require(refused, "Too long.");
+        });
+
+        test("Bindings: the press and its times are kept in the file, which without them is as before", () =>
+        {
+            var path = Path.Combine(root, "bindings-press.json"); BindingInput[] five = [Button(Stick, 4)];
+            var plain = BindingsFile.Empty.With("engineToggleKey", five); plain.Save(path); var before = File.ReadAllText(path); require(!before.Contains("press", StringComparison.OrdinalIgnoreCase), "Written for a normal press: " + before);
+            require(BindingsFile.Load(path) is { Times: { Long: 500, Double: 300 }, Bindings: [{ Press: KeyPress.Normal }] }, "The times it has out of the box.");
+            var file = plain.With("audioToggleKey", five, null, KeyPress.Long).With("neuralToggleKey", five, null, KeyPress.Double).WithTime(KeyPress.Long, 800); file.Save(path); var read = BindingsFile.Load(path); var good = File.ReadAllText(path);
+            require(read.Bindings.Select(b => b.Press).SequenceEqual([KeyPress.Normal, KeyPress.Long, KeyPress.Double]) && read.Times == new PressTimes(800, 300) && read.Times.Of(KeyPress.Double) == 300 && read.Times.Of(KeyPress.Normal) == 0, good);
+            require(read.WithTime(KeyPress.Long, 500).PressTimes is null && read.With("audioToggleKey", null).Times.Long == 800, "Its own times again are not written; a removed combination leaves them.");
+            require(read.Bindings[1].ToString() == "Stick: button 5 (long press)" && read.Bindings[1].Bridge.Code == "135:0", "Its name and its bridge key.");
+            foreach (var (press, time) in new[] { (KeyPress.Long, 199), (KeyPress.Long, 2001), (KeyPress.Double, 99), (KeyPress.Double, 1001) }) { var refused = false; try { file.WithTime(press, time); } catch (InvalidOperationException) { refused = true; } require(refused, $"{press} {time}"); }
+            foreach (var bad in new[] { good.Replace("\"Long\"", "\"Longer\""), good.Replace("\"Long\"", "1"), good.Replace("800", "5000"), good.Replace("800", "\"x\"") }) { require(bad != good, "Nothing to refuse."); File.WriteAllText(path, bad); var said = false; try { BindingsFile.Load(path); } catch (InvalidDataException) { said = true; } require(said, "Read without a word: " + bad); }
+        });
+
         test("Bindings: a device with a new GUID is found by its name, never while the old one is connected", () =>
         {
             const string moved = "{33333333-0000-0000-0000-000000000000}"; var wanted = Button(Stick, 2);
@@ -83,12 +201,12 @@ static class BindingsTests
             require(!BindingMatcher.Is(wanted, Button(moved, 2, "Other"), [new(moved, "Other", 32, 1)]) && !BindingMatcher.Is(wanted, Button(moved, 3), []), "Another device or button.");
         });
 
-        test("Bindings: recording ends at the first release, holds four at most and Esc alone cancels", () =>
+        test("Bindings: recording ends at the first release, holds five at most and Esc alone cancels", () =>
         {
             var capture = new BindingCapture();
             require(!capture.Apply(new(Key(0x0D), false)) && !capture.Done, "The release of Enter from the menu ended it.");
             for (var i = 0; i < 6; i++) capture.Apply(new(Button(Stick, i), true));
-            require(capture.Inputs.Count == 4 && !capture.Apply(new(Button(Stick, 5), false)) && capture.Apply(new(Button(Stick, 1), false)) && capture.Done, "Four inputs, ended by one of them.");
+            require(capture.Inputs.Count == 5 && !capture.Apply(new(Button(Stick, 5), false)) && capture.Apply(new(Button(Stick, 1), false)) && capture.Done, "Five inputs, ended by one of them.");
             var cancel = new BindingCapture(); require(cancel.Apply(new(Key(0x1B), true)) && cancel.Cancelled, "Esc cancels.");
             var with = new BindingCapture(); with.Apply(new(Button(Stick, 0), true)); with.Apply(new(Key(0x1B), true)); require(!with.Cancelled && with.Inputs.Count == 2, "Esc after another input is part of it.");
         });
@@ -98,7 +216,7 @@ static class BindingsTests
             require(BridgeAction.All.Select(a => a.BridgeKey).SequenceEqual(Enumerable.Range(0x7F, 9)) && BridgeAction.All.All(a => typeof(VrProfile).GetProperty(char.ToUpperInvariant(a.Id[0]) + a.Id[1..])?.PropertyType == typeof(string)), "Every action is an in-flight key of the profile, F16 to F24.");
             require(new KeyBinding("engineToggleKey", [Button(Stick, 1)]).Bridge.Code == "129:0" && new KeyBinding("engineToggleKey", [Key(BindingKeys.Shift), Key(BindingKeys.Control), Button(Stick, 1)]).Bridge.ToString() == "Ctrl+Shift+F18", "Bridge key.");
             foreach (var action in BridgeAction.All) require(NeuralHotkeys.TryParse(new KeyBinding(action.Id, [Button(Stick, 1)]).Bridge.Code, out var key) && NeuralHotkeys.Problem(key) is null, "DCS Control refuses the bridge key of " + action.Id);
-            BindingInput[][] refused = [[], [Key(0x4B)], [Key(BindingKeys.Control)], [Key(BindingKeys.Control), Key(BindingKeys.Alt)], [Key(BindingKeys.Alt), Key(0x73)], [Key(0x81)], [Key(0x7F), Button(Stick, 1)], [new BindingInput()], [Button(Stick, 128)], [Button("", 1)], [Button(Stick, 1) with { Key = 65 }], [.. Enumerable.Range(0, 5).Select(i => Button(Stick, i))]];
+            BindingInput[][] refused = [[], [Key(0x4B)], [Key(BindingKeys.Control)], [Key(BindingKeys.Control), Key(BindingKeys.Alt)], [Key(BindingKeys.Alt), Key(0x73)], [Key(0x81)], [Key(0x7F), Button(Stick, 1)], [new BindingInput()], [Button(Stick, 128)], [Button("", 1)], [Button(Stick, 1) with { Key = 65 }], [.. Enumerable.Range(0, 6).Select(i => Button(Stick, i))]];
             for (var i = 0; i < refused.Length; i++) require(KeyBinding.Problem(refused[i]) is not null, $"Accepted: case {i}");
             BindingInput[][] taken = [[Button(Stick, 1)], [Key(BindingKeys.Control), Button(Stick, 1)], [Key(0x4B), Button(Stick, 1)], [Key(BindingKeys.Control), Key(0x4B)], [Key(0x78)], [BindingInput.OfHat(Stick, "Stick", 0, HatDirection.Down)]];
             for (var i = 0; i < taken.Length; i++) require(KeyBinding.Problem(taken[i]) is null, $"Refused: case {i}, {KeyBinding.Problem(taken[i])}");
@@ -178,6 +296,7 @@ static class BindingsTests
             require(keys.Press("colorModeKey") is null, "Another action of the same module.");
             require(keys.SwitchOf("engineToggleKey") == new KeySwitch(0, -1) && keys.SwitchOf("nothing") == new KeySwitch(0, -1), "No switch yet."); module.Write(FlightKeys.State + engine, 0xFFFF0102u);
             require(keys.SwitchOf("engineToggleKey") == new KeySwitch(0xFFFF, 0) && keys.SwitchOf("colorModeKey") == new KeySwitch(0, -1), "The last switch, not the state now.");
+            require(keys.Now("engineToggleKey") == 1 && keys.Now("colorModeKey") is null && keys.Now("nothing") is null, "How it stands now; nobody listens."); module.Write(FlightKeys.State + engine, 0xFFFF0100u); require(keys.Now("engineToggleKey") == -1, "Not told.");
             look = null; time = 0; require(keys.Press("engineToggleKey") == BridgePress.NotTaken && time > FlightKeys.StaleMilliseconds, "A module that does not answer: said so, and never a second press by keyboard.");
             module.Write(4, FlightKeys.Version + 1); require(FlightKeys.Of(Shared()) is null, "A block of another version.");
             // By name, as in flight: a process id no DCS has.
@@ -325,7 +444,14 @@ static class BindingsTests
             Press(Key(0x7B)); Pressed("", "Without its modifiers."); Release(Key(0x7B)); Press(Key(BindingKeys.Control), Key(BindingKeys.Shift), Key(0x7B)); Pressed("neuralToggleKey", "An ordinary key.");
             Release(Key(0x7B), Key(BindingKeys.Shift), Key(BindingKeys.Control)); Press(Key(0x4B)); Pressed("", "A key that is not on the page.");
             require(recorder.Poll().Inputs.Count == 0, "Nothing is recorded.");
-            Press(b3); recorder.Watch([], []); Pressed("", "Another page.");
+            Press(b3); recorder.Watch([], []); Pressed("", "Another page."); Release(b3);
+            // As in flight: which of the keys on one button it is shows once it is known.
+            var now = 0L; using var timed = new BindingRecorder([new(Stick, "Stick", 32, 1)], () => now); timed.Pressed(); timed.Watch([new("engineToggleKey", [b3]), new("neuralToggleKey", [b3]) { Press = KeyPress.Long }], [], new(600, 300));
+            string At(long time) { now = time; return string.Join(" ", timed.Pressed()); }
+            timed.Feed(new(b3, true)); require(At(200) == "" && At(400) == "" && At(590) == "" && At(610) == "neuralToggleKey" && At(800) == "neuralToggleKey", "The long press."); timed.Feed(new(b3, false)); require(At(850) == "", "Let go.");
+            timed.Feed(new(b3, true)); require(At(900) == "", "Not known yet."); timed.Feed(new(b3, false)); require(At(910) == "engineToggleKey" && At(920) == "", "The normal one, once.");
+            timed.Watch([new("engineToggleKey", [b3]) { Press = KeyPress.Hold }], []); timed.Feed(new(b3, true)); require(At(930) == "" && At(1130) == "engineToggleKey" && At(3000) == "engineToggleKey", "On while held."); timed.Feed(new(b3, false)); require(At(3010) == "", "Dark once let go.");
+            timed.Watch([new("engineToggleKey", [b3]) { Press = KeyPress.Hold }], [], new(Hold: 0, Gap: 100)); timed.Feed(new(b3, true)); At(3100); timed.Feed(new(b3, false)); require(At(3150) == "engineToggleKey", "Lit in the pause."); timed.Feed(new(b3, true)); require(At(3160) == "engineToggleKey", "Lit in the next pulse."); timed.Feed(new(b3, false)); At(3170); require(At(3300) == "", "Dark after the last.");
             var refused = false; try { recorder.Watch([new("engineToggleKey", [])], []); } catch (InvalidOperationException) { refused = true; } require(refused, "An empty combination.");
         });
     }

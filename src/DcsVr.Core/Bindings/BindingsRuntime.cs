@@ -83,7 +83,7 @@ public static class BindingsRuntime
         }
 
         // Its log can hold what was pressed only as the combinations' names: never another key.
-        IReadOnlyList<KeyBinding> bindings = [];
+        var active = ActiveBindings.None; var neuralStartsOn = false;
         DateTime written = default;
         void Reload()
         {
@@ -92,9 +92,11 @@ public static class BindingsRuntime
             try
             {
                 if (applied() is not { } profile) { Log("The applied profile cannot be read."); return; }
-                Volatile.Write(ref bindings, BindingsFile.Load(file).ActiveIn(profile));
+                var combinations = BindingsFile.Load(file); var bindings = combinations.ActiveIn(profile);
+                Volatile.Write(ref neuralStartsOn, profile.NeuralRendering); Volatile.Write(ref active, new(bindings, combinations.Times));
                 foreach (var binding in bindings) Log($"  {BridgeAction.Find(binding.Action)!.Name}: {binding} -> {binding.Bridge}");
                 if (bindings.Count == 0) Log("  The applied profile uses no combination.");
+                if (bindings.Any(b => b.Press != KeyPress.Normal)) Log($"  Long press: held for {combinations.Times.Long} ms. Double press: again within {combinations.Times.Double} ms. While Held: on after {combinations.Times.Hold} ms, pauses of less than {combinations.Times.Gap} ms not counted.");
             }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { Log("The combinations cannot be read: " + e.Message); }
         }
@@ -104,29 +106,47 @@ public static class BindingsRuntime
         using var stopping = new ManualResetEvent(false); using var finished = new ManualResetEvent(false);
         using var standDown = new EventWaitHandle(false, EventResetMode.AutoReset, StandDownName);
         using var reader = new InputReader(); using var sender = new BridgeKeySender(reader.KeyHeld);
-        using var presses = new BlockingCollection<KeyBinding>(8);
+        using var presses = new BlockingCollection<KeyBinding?>(8); // null: only to look at what is held
         // Of the DCS being followed. Opened before the first press, so that it is there however late a module looks.
         FlightKeys? inside = null; var insideLock = new Lock();
-        void Attach(int? dcs) { lock (insideLock) { inside?.Dispose(); inside = dcs is { } id ? FlightKeys.Open(id) : null; } }
+        HeldActions? holds = null; var dcsNow = 0;
+        void Attach(int? dcs) { holds?.Clear(); Volatile.Write(ref dcsNow, dcs ?? 0); lock (insideLock) { inside?.Dispose(); inside = dcs is { } id ? FlightKeys.Open(id) : null; } }
         // Never the name of the pilot's own sound file: this log goes into diagnostic packages.
         using var sounds = new SoundFeedback(action => { lock (insideLock) return inside?.SwitchOf(action); }, (binding, state) => Log($"  {BridgeAction.Find(binding.Action)!.Name} is now: {state.Name}"),
             sound => { if (play?.Invoke(sound) == false) Log("  Its sound could not be played."); });
         reader.DevicesListed += devices => Log("Controllers: " + (devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => $"{d.Name} ({d.Buttons} buttons, {d.Hats} hats)"))));
-        reader.Changed += change => { foreach (var binding in reader.Completed(Volatile.Read(ref bindings), change)) presses.TryAdd(binding); };
+        var detector = new PressDetector();
+        void Press(IReadOnlyList<FiredBinding> fired) { foreach (var (binding, on) in fired) if (binding.Press == KeyPress.Hold) { holds!.Set(binding, on); presses.TryAdd(null); } else presses.TryAdd(binding); }
+        reader.Changed += change => { var use = Volatile.Read(ref active); detector.Use(use.Bindings, use.Times); Press(reader.Apply(detector, use.Bindings, change)); };
+        reader.Looked += () => Press(reader.Look(detector));
+        BridgePress Do(KeyBinding binding)
+        {
+            sounds.Before(binding);
+            BridgePress? direct; lock (insideLock) direct = inside?.Press(binding.Action);
+            var result = direct ?? sender.Press(binding.Bridge); sounds.After(binding);
+            Log($"{BridgeAction.Find(binding.Action)!.Name}: {binding} -> " + direct switch
+            {
+                BridgePress.Pressed => "taken by its module in DCS", not null => "its module in DCS did not take it", _ => $"{binding.Bridge} "
+            } + (direct is not null ? "" : result switch
+            {
+                BridgePress.Pressed => "pressed", BridgePress.NotTaken => "was not taken by Windows", _ => "not pressed: another of Ctrl, Alt and Shift was held"
+            }));
+            return result;
+        }
+        ActionState StateOf(string action)
+        {
+            lock (insideLock)
+                // DLSS 5 says how it stands from its first switch on: until then it is as the profile starts it.
+                return inside?.Now(action) is not { } now ? default : new(now >= 0 ? now == 1 : action == "neuralToggleKey" ? Volatile.Read(ref neuralStartsOn) : null, inside.SwitchOf(action).Count);
+        }
+        holds = new(StateOf, Do, binding => Log($"{BridgeAction.Find(binding.Action)!.Name}: {binding} -> it does not follow, left as it is"), () => InFront(Volatile.Read(ref dcsNow)));
         var presser = new Thread(() =>
         {
-            foreach (var binding in presses.GetConsumingEnumerable())
+            var busy = false;
+            while (!presses.IsCompleted)
             {
-                sounds.Before(binding);
-                BridgePress? direct; lock (insideLock) direct = inside?.Press(binding.Action);
-                var result = direct ?? sender.Press(binding.Bridge); sounds.After(binding);
-                Log($"{BridgeAction.Find(binding.Action)!.Name}: {binding} -> " + direct switch
-                {
-                    BridgePress.Pressed => "taken by its module in DCS", not null => "its module in DCS did not take it", _ => $"{binding.Bridge} "
-                } + (direct is not null ? "" : result switch
-                {
-                    BridgePress.Pressed => "pressed", BridgePress.NotTaken => "was not taken by Windows", _ => "not pressed: another of Ctrl, Alt and Shift was held"
-                }));
+                if (presses.TryTake(out var binding, busy ? HeldActions.Look : Timeout.Infinite) && binding is not null) Do(binding);
+                busy = holds.Poll();
             }
         }) { IsBackground = true, Name = "Bridge keys" };
         // Sign-out, or the console closed by hand: whatever is held is let go before Windows ends the process.
@@ -162,6 +182,11 @@ public static class BindingsRuntime
             foreach (var signal in signals) signal.Dispose();
         }
     }
+
+    /// <summary>As the modules ask it (dcsvr_keys.h, DcsInFront).</summary>
+    private static bool InFront(int pid) => GetWindowThreadProcessId(GetForegroundWindow(), out var process) != 0 && process == pid;
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out int process);
 
     /// <summary>Until this DCS ends (null) or the reader is told to stop (why).</summary>
     private static string? WaitForExit(int pid, WaitHandle stopping, WaitHandle standDown, Action everyFewSeconds)

@@ -249,7 +249,16 @@ aside.info dd{color:var(--so);font-size:13px}
 #comboSoundNote{margin:0}
 .combo-line{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .combo-line select{flex:1 1 180px}
-.combo-press{margin-top:8px}
+.combo-show{margin-top:8px}
+.combo-time{display:flex;align-items:center;gap:10px}
+.combo-time[hidden]{display:none}
+#comboPressTitle{margin:16px 0 8px}
+.combo-presses{display:grid;grid-template-columns:90px 1fr;gap:8px;align-items:start;margin-bottom:8px}
+.combo-presses>span{padding-top:7px}
+.combo-presses p{margin:4px 0 0}
+.combo-presses p:empty{display:none}
+#comboHold{width:max-content;max-width:100%}
+#comboPressNote{margin:8px 0 0}
 .combo-status{min-height:20px;margin:8px 0 12px;color:var(--mu)}
 .combo-status.error{color:var(--rd)}
 .combo-status.active{color:var(--amh)}
